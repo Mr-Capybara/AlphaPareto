@@ -1,10 +1,10 @@
+from __future__ import annotations
+
 import json
 import os
 from typing import Optional, Tuple, List
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
-from openai import OpenAI
-import fire
 
 import numpy as np
 from sb3_contrib.ppo_mask import MaskablePPO
@@ -24,9 +24,6 @@ from alphagen.utils import reseed_everything, get_logger
 from alphagen.rl.env.core import AlphaEnvCore
 from alphagen_qlib.calculator import QLibStockDataCalculator
 from alphagen_qlib.stock_data import initialize_qlib
-from alphagen_llm.client import ChatClient, OpenAIClient, ChatConfig
-from alphagen_llm.prompts.system_prompt import EXPLAIN_WITH_TEXT_DESC
-from alphagen_llm.prompts.interaction import InterativeSession, DefaultInteraction
 
 
 def read_alphagpt_init_pool(seed: int) -> List[Expression]:
@@ -54,6 +51,10 @@ def build_parser() -> ExpressionParser:
 
 
 def build_chat_client(log_dir: str) -> ChatClient:
+    from openai import OpenAI
+    from alphagen_llm.client import OpenAIClient, ChatConfig
+    from alphagen_llm.prompts.system_prompt import EXPLAIN_WITH_TEXT_DESC
+
     logger = get_logger("llm", os.path.join(log_dir, "llm.log"))
     return OpenAIClient(
         client=OpenAI(base_url="https://api.ai.cs.ac.cn/v1"),
@@ -108,7 +109,8 @@ class CustomCallback(BaseCallback):
         self.logger.record('pool/last_lambda', self.pool._pool_lambda.tolist() if self.pool._pool_lambda is not None else None)
         self.logger.record('pool/last_reward_vec', self.pool._pool_reward_vec.tolist() if self.pool._pool_reward_vec is not None else None)
         self.logger.record('pool/eval_cnt', self.pool.eval_cnt)
-        n_days = sum(calculator.data.n_days for calculator in self.valid_calculators)
+        if not self.pool.size:
+            return
 
         for i, valid_calculator in enumerate(self.valid_calculators, start=1):
             ic_valid = self.pool.test_ensemble(valid_calculator)
@@ -116,27 +118,21 @@ class CustomCallback(BaseCallback):
             obj_valid = self.pool.test_ensemble_obj(valid_calculator)
             self.logger.record(f'Valid/obj_', obj_valid)
         
-        ic_test = self.pool.test_ensemble(self.test_calculators[0])
-        obj_test = self.pool.test_ensemble_obj(self.test_calculators[0])
-        self.logger.record(f'Test/ic_', ic_test)
-        self.logger.record(f'Test/obj_', obj_test)
-
-        if obj_valid > self.best_valid_obj:
+        if np.isfinite(obj_valid) and obj_valid > self.best_valid_obj:
             self.best_valid_obj = obj_valid
             self.best_pool = self.pool.clone()
             self.best_model_step = self.num_timesteps
-            
-        best_pool_test_ic = self.best_pool.test_ensemble(self.test_calculators[0])
-        best_pool_test_obj = self.best_pool.test_ensemble_obj(self.test_calculators[0])
-            
-        self.save_checkpoint(add_info = {
-            'valid_ic': ic_valid,
-            "valid_obj": obj_valid,
-            'test_ic': ic_test,
-            "test_obj": obj_test,
-            "best_pool_test_ic": best_pool_test_ic,
-            "best_pool_test_obj": best_pool_test_obj,
-        })
+
+        metrics = {'valid_ic': ic_valid, 'valid_obj': obj_valid}
+        if self.test_calculators and self.best_pool is not None:
+            test = self.test_calculators[0]
+            metrics.update(test_ic=self.pool.test_ensemble(test),
+                           test_obj=self.pool.test_ensemble_obj(test),
+                           best_pool_test_ic=self.best_pool.test_ensemble(test),
+                           best_pool_test_obj=self.best_pool.test_ensemble_obj(test))
+            self.logger.record('Test/ic_', metrics['test_ic'])
+            self.logger.record('Test/obj_', metrics['test_obj'])
+        self.save_checkpoint(metrics)
 
     def save_checkpoint(self, add_info):
         path = os.path.join(self.save_path, f'{self.num_timesteps}_steps')
@@ -203,10 +199,24 @@ def run_single_experiment(
     use_llm: bool = False,
     llm_every_n_steps: int = 25_000,
     drop_rl_n: int = 5,
-    llm_replace_n: int = 3
+    llm_replace_n: int = 3,
+    qlib_dir: str = "~/.qlib/qlib_data/cn_data_rolling",
+    train_start: str = '2013-07-01',
+    train_end: str = '2023-06-30',
+    valid_start: str = '2023-07-01',
+    valid_end: str = '2024-06-30',
+    validation_only: bool = False,
+    output_dir: Optional[str] = None,
+    rollout_steps: int = 2048,
+    device_name: str = 'cuda:0',
 ):
     reseed_everything(seed)
-    initialize_qlib("~/.qlib/qlib_data/cn_data_rolling")
+    dates = tuple(map(date.fromisoformat, (train_start, train_end, valid_start, valid_end)))
+    if not dates[0] <= dates[1] < dates[2] <= dates[3]:
+        raise ValueError("Training and validation dates must be disjoint and ordered")
+    if rollout_steps < 128 or rollout_steps % 128 or steps < rollout_steps:
+        raise ValueError("Budget must cover a rollout with a multiple of the 128-sample minibatch")
+    initialize_qlib(qlib_dir)
 
     llm_replace_n = 0 if not use_llm else llm_replace_n
     print(f"""[Main] Starting training process
@@ -226,10 +236,10 @@ def run_single_experiment(
         "rl" if not use_llm else
         f"llm_d{drop_rl_n}")
     name_prefix = f"AlphaPareto_{llm_model}/{instruments}_{pool_capacity}_{seed}_{leading_days}_{timestamp}_{tag}"
-    save_path = os.path.join("./out/A100/results", name_prefix)
+    save_path = output_dir or os.path.join("./out/A100/results", name_prefix)
     os.makedirs(save_path, exist_ok=True)
 
-    device = torch.device("cuda:0")
+    device = torch.device(device_name)
     close = Feature(FeatureType.CLOSE)
     target = Ref(close, -leading_days) / close - 1
 
@@ -238,20 +248,19 @@ def run_single_experiment(
             instrument=instruments,
             start_time=start,
             end_time=end,
-            device=device
+            device=device,
+            label_horizon=leading_days if validation_only else 0,
         )
     
-    segments = [
-        ('2013-07-01', '2023-06-30'),
-        ('2023-07-01', '2024-06-30'), 
-        ('2024-07-01', '2025-06-30')
-    ]
-    
-    datasets = [get_dataset(*s) for s in segments]
-    calculators = [QLibStockDataCalculator(d, target) for d in datasets]
-    train_calculator = calculators[0]
-    valid_calculator = calculators[1]
-    test_calculator = calculators[2]
+    segments = [(train_start, train_end), (valid_start, valid_end)]
+    if not validation_only:
+        segments.append(('2024-07-01', '2025-06-30'))
+    datasets = [get_dataset(*segment) for segment in segments]
+    if datasets[0].n_days < 252:
+        raise ValueError('The Pareto objective requires at least 252 training feature days')
+    calculators = [QLibStockDataCalculator(data, target) for data in datasets]
+    train_calculator, valid_calculator = calculators[:2]
+    test_calculators = calculators[2:]
 
     def build_pool(exprs: List[Expression], c0: float = 0.0) -> LinearAlphaPool:
         pool = MseAlphaPool(
@@ -270,6 +279,8 @@ def run_single_experiment(
     if alphagpt_init:
         pool = build_pool(read_alphagpt_init_pool(seed))
     elif use_llm:
+        from alphagen_llm.prompts.interaction import DefaultInteraction
+
         chat = build_chat_client(save_path)
         inter = DefaultInteraction(
             build_parser(), chat, build_pool,
@@ -286,7 +297,7 @@ def run_single_experiment(
     checkpoint_callback = CustomCallback(
         save_path=save_path,
         valid_calculators=[valid_calculator], 
-        test_calculators=[test_calculator],
+        test_calculators=test_calculators,
         verbose=1,
         chat_session=inter,
         llm_every_n_steps=llm_every_n_steps,
@@ -308,6 +319,7 @@ def run_single_experiment(
                 llm_backend=os.environ.get("DEEPSEEK_BACKEND"),
             ),
         ),
+        n_steps=rollout_steps,
         gamma=1.,
         ent_coef=0.01,
         batch_size=128,
@@ -316,6 +328,8 @@ def run_single_experiment(
         verbose=1,
     )
 
+    extractor = model.policy.features_extractor
+    embedding_weights = extractor.llm_FFN[0].weight.detach().clone()
     model.learn(
         total_timesteps=steps,
         callback=checkpoint_callback,
@@ -324,7 +338,27 @@ def run_single_experiment(
 
     valid_best_obj = checkpoint_callback.best_valid_obj
     valid_best_pool = checkpoint_callback.best_pool
+    if valid_best_pool is None:
+        raise RuntimeError('Training did not produce a finite nonempty validation pool')
     valid_ic_ret = valid_best_pool.test_ensemble(valid_calculator)
+    if validation_only:
+        pool_data = valid_best_pool.to_json_dict()
+        if not all(np.isfinite(pool_data[key]).all() for key in ('weights', 'lambda', 'reward_vec')):
+            raise RuntimeError('Non-finite factor weights or Pareto diagnostics')
+        summary = {
+            'steps': model.num_timesteps, 'optimizer_epochs': model._n_updates,
+            'training_days': datasets[0].n_days, 'validation_days': datasets[1].n_days,
+            'encoded_pool_states': len(extractor._llm_cache),
+            'embedding_projection_updated': not torch.equal(embedding_weights, extractor.llm_FFN[0].weight),
+            'best_model_step': checkpoint_callback.best_model_step, 'valid_ic': valid_ic_ret,
+            'valid_obj': valid_best_obj,
+        }
+        model.save(os.path.join(save_path, 'final_model'))
+        Path(save_path, 'pool.json').write_text(json.dumps(pool_data, indent=2) + '\n')
+        Path(save_path, 'run.json').write_text(json.dumps(summary, indent=2) + '\n')
+        print(json.dumps(summary))
+        return
+    test_calculator = test_calculators[0]
     test_ic_ret = valid_best_pool.test_ensemble(test_calculator)
     test_obj = valid_best_pool.test_ensemble_obj(test_calculator)
     state = valid_best_pool.state
@@ -403,18 +437,31 @@ if __name__ == '__main__':
     parser.add_argument('--leading-days', type=int, default=20, help='Leading days for target calculation')
     parser.add_argument('--llm', type=str, default='deepseek-llm-7b-chat', help='LLM model to use in Enhanced_LSTMSharedNet')
     parser.add_argument('--c0', type=float, default=0.0, help='The first dimension of thresholds in Pareto front selection')
+    parser.add_argument('--qlib-dir', default="~/.qlib/qlib_data/cn_data_rolling")
+    parser.add_argument('--train-start', default='2013-07-01')
+    parser.add_argument('--train-end', default='2023-06-30')
+    parser.add_argument('--valid-start', default='2023-07-01')
+    parser.add_argument('--valid-end', default='2024-06-30')
+    parser.add_argument('--device', default='cuda:0')
+    parser.add_argument('--validation-only', action='store_true')
+    parser.add_argument('--output-dir')
+    parser.add_argument('--rollout-steps', type=int, default=2048)
+    parser.add_argument('--steps', type=int)
+    parser.add_argument('--seed', type=int)
     args = parser.parse_args()
-    p = args.pool_capacity
-    instruments = args.instruments
-    leading_days = args.leading_days
-    llm_model = args.llm
-    c0 = args.c0
-    
-    fire.Fire(main(
-        random_seeds = (0, 42, 128, 256, 512),
-        instruments = instruments,
-        pool_capacity = p,
-        leading_days = leading_days,
-        llm_model = llm_model,
-        c0 = c0
-    ))
+    seeds = (0, 42, 128, 256, 512) if args.seed is None else (args.seed,)
+    if args.output_dir and len(seeds) != 1:
+        parser.error('--output-dir requires one explicit --seed')
+    budgets = {10: 200_000, 20: 250_000, 50: 300_000, 100: 350_000}
+    if args.steps is None and args.pool_capacity not in budgets:
+        parser.error('Specify --steps for this pool capacity')
+    for seed in seeds:
+        run_single_experiment(
+            seed=seed, instruments=args.instruments, pool_capacity=args.pool_capacity,
+            leading_days=args.leading_days, llm_model=args.llm, c0=args.c0,
+            steps=args.steps if args.steps is not None else budgets[args.pool_capacity],
+            qlib_dir=args.qlib_dir, train_start=args.train_start, train_end=args.train_end,
+            valid_start=args.valid_start, valid_end=args.valid_end, device_name=args.device,
+            validation_only=args.validation_only, output_dir=args.output_dir,
+            rollout_steps=args.rollout_steps,
+        )

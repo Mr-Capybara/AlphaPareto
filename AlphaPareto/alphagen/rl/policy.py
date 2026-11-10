@@ -181,6 +181,7 @@ class Enhanced_LSTMSharedNet(BaseFeaturesExtractor):
                 pool_json,
                 endpoint=self.llm_endpoint,
                 model=self.llm_model,
+                expected_dim=self.llm_FFN[0].in_features,
                 backend=self.llm_backend,
             )
             tensor = torch.as_tensor(features, dtype=torch.float32, device=self.device)

@@ -264,7 +264,7 @@ class LinearAlphaPool(AlphaPoolBase, metaclass=ABCMeta):
                     return float(torch.matmul(reward_vec, lam).item())
                 else:
                     raise ValueError("No lambda found for test objective calculation.")
-        except Exception:
+        except Exception as e:
             print("Error in calculating test objective, fallback to IC:", str(e))
             pass
         return ic
