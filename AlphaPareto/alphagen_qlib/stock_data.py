@@ -80,6 +80,9 @@ class StockData:
                 .load(self._instrument, real_start_time, real_end_time))
 
     def _get_data(self) -> Tuple[torch.Tensor, pd.Index, pd.Index]:
+        if os.environ.get('ALPHAX_PROTOCOL') == 'plan8-v1':
+            from alphax_benchmark.data import load_stock_data
+            return load_stock_data(self)
         features = ['$' + f.name.lower() for f in self._features]
         df = self._load_exprs(features)
         df = df.stack().unstack(level=1)

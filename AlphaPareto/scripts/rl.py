@@ -122,6 +122,8 @@ class CustomCallback(BaseCallback):
             self.best_valid_obj = obj_valid
             self.best_pool = self.pool.clone()
             self.best_model_step = self.num_timesteps
+            if os.environ.get('ALPHAX_PROTOCOL') == 'plan8-v1':
+                self.model.save(os.path.join(self.save_path, 'best_model'))
 
         metrics = {'valid_ic': ic_valid, 'valid_obj': obj_valid}
         if self.test_calculators and self.best_pool is not None:
@@ -135,7 +137,8 @@ class CustomCallback(BaseCallback):
         self.save_checkpoint(metrics)
 
     def save_checkpoint(self, add_info):
-        path = os.path.join(self.save_path, f'{self.num_timesteps}_steps')
+        filename = 'latest' if os.environ.get('ALPHAX_PROTOCOL') == 'plan8-v1' else f'{self.num_timesteps}_steps'
+        path = os.path.join(self.save_path, filename)
         self.model.save(path)   # type: ignore
         if self.verbose > 1:
             print(f'Saving model checkpoint to {path}')
@@ -242,6 +245,9 @@ def run_single_experiment(
     device = torch.device(device_name)
     close = Feature(FeatureType.CLOSE)
     target = Ref(close, -leading_days) / close - 1
+    if os.environ.get('ALPHAX_PROTOCOL') == 'plan8-v1':
+        from alphax_benchmark.data import target as benchmark_target
+        target = benchmark_target(target)
 
     def get_dataset(start: str, end: str) -> StockData:
         return StockData(
